@@ -12,113 +12,145 @@ import simulation
 # --- 1. Define Simulation Parameters ---
 
 # High-level simulation controls
-# Note: For a real run, NUM_PACKETS should be > 1,000,000
-NUM_PACKETS = 100000
-DEVICE = "gpu"  # Can be 'cpu' or 'gpu'
-BATCH_SIZE = 10000  # Number of packets to process in parallel
+DEVICE = "cpu"  # Can be 'cpu' or 'gpu'
+NUM_INITIAL_PACKETS = 50000
+TOTAL_SIM_TIME = 5e4  # seconds
+NUM_TIME_STEPS = 100
 
 # Physical parameters of the ejecta
 SIM_PARAMS = {
     "radius": 1.0e15,  # cm
     "v_max": 1.5e9,  # cm/s (15,000 km/s)
-    "c": 3.0e10,  # cm/s
+    "c": simulation.C_LIGHT,
+    "num_lines": 1000,
+    "clumpy": False,
+    "initial_temperature": 10000.0,  # K
 }
 
-# --- 2. Define the Experiments to Run ---
+# --- 2. Setup the Simulation Environment ---
 
-# We will run simulations for different numbers of lines and gas distributions
-experiments = {
-    "100 Lines (Non-Thermal)": {"num_lines": 100, "clumpy": False},
-    "10000 Lines (Thermalized)": {"num_lines": 10000, "clumpy": False},
-    "10000 Lines (Clumpy)": {"num_lines": 10000, "clumpy": True},
+print("--- Setting up simulation environment ---")
+start_time = time.time()
+
+# a. Create the opacity table
+opacity_data = physics.create_opacity_table(num_lines=SIM_PARAMS["num_lines"])
+
+# b. Create the simulation grid
+grid = simulation.SimulationGrid(
+    clumpy=SIM_PARAMS["clumpy"],
+    radius=SIM_PARAMS["radius"],
+    initial_temperature=SIM_PARAMS["initial_temperature"],
+)
+
+# c. Create the initial burst of photon packets
+print(f"-> Creating {NUM_INITIAL_PACKETS} initial packets...")
+initial_packets = {
+    "pos": np.zeros((NUM_INITIAL_PACKETS, 3)),
+    "dir": np.random.randn(NUM_INITIAL_PACKETS, 3),
+    "freq": np.random.random(NUM_INITIAL_PACKETS),
+    "energy": np.ones(NUM_INITIAL_PACKETS)
+    * (1.0 / NUM_INITIAL_PACKETS),  # Normalized total energy
 }
+initial_packets["dir"] /= np.linalg.norm(
+    initial_packets["dir"], axis=1, keepdims=True
+)
 
-results = {}
+active_packets = initial_packets
+all_escaped_packets = []
 
-# --- 3. Execute the Simulations ---
+setup_time = time.time()
+print(f"-> Setup complete in {setup_time - start_time:.2f} seconds.")
 
-for name, params in experiments.items():
-    print(f"--- Running Experiment: {name} ---")
-    start_time = time.time()
+# --- 3. Execute the Time-Dependent Simulation ---
 
-    # a. Create the opacity table for this experiment using our final, more realistic model
-    opacity_data = physics.create_opacity_table(num_lines=params["num_lines"])
+print("\n--- Running Time-Dependent IMC Simulation ---")
+time_steps = np.linspace(0, TOTAL_SIM_TIME, NUM_TIME_STEPS)
+dt = time_steps[1] - time_steps[0]
 
-    # b. Create the density grid
-    grid = simulation.SimulationGrid(
-        clumpy=params["clumpy"], radius=SIM_PARAMS["radius"]
+for t in tqdm(time_steps, desc="Simulating"):
+    if not active_packets or len(active_packets["pos"]) == 0:
+        print("\nNo active packets left. Ending simulation early.")
+        break
+
+    # a. Advance all active packets for one time step
+    (
+        surviving_packets,
+        escaped_this_step,
+        absorbed_energy_grid,
+    ) = simulation.advance_one_time_step(
+        active_packets, grid, opacity_data, SIM_PARAMS, dt, device=DEVICE
     )
 
-    # c. Process packets in batches to show progress
-    num_batches = (NUM_PACKETS + BATCH_SIZE - 1) // BATCH_SIZE
+    # b. Store the packets that escaped in this step
+    if escaped_this_step and len(escaped_this_step["pos"]) > 0:
+        all_escaped_packets.append(escaped_this_step)
 
-    all_escaped_packets = []
+    # c. Emit new thermal packets from the grid to prepare for cooling
+    num_new_packets = NUM_INITIAL_PACKETS - len(surviving_packets.get("pos", []))
+    num_packets_per_cell = max(1, int(num_new_packets / grid.resolution**3))
+    thermal_packets, emitted_energy_grid = simulation.emit_thermal_packets(
+        grid, dt, num_packets_per_cell=num_packets_per_cell, device=DEVICE
+    )
 
-    # Use tqdm with a manually set total to track progress by photon, not by batch
-    with tqdm(total=NUM_PACKETS, desc=f"Simulating {name}") as pbar:
-        for _ in range(num_batches):
-            # For the last batch, only simulate the remaining packets
-            packets_in_this_batch = min(BATCH_SIZE, NUM_PACKETS - pbar.n)
-            if packets_in_this_batch <= 0:
-                break
+    # d. Update the gas temperature based on the net energy change
+    simulation.update_gas_temperature(
+        grid, absorbed_energy_grid, emitted_energy_grid, dt
+    )
 
-            escaped_batch = simulation.propagate_packets(
-                num_packets=packets_in_this_batch,
-                grid=grid,
-                opacity_data=opacity_data,
-                sim_params=SIM_PARAMS,
-                device=DEVICE,
-            )
-            if escaped_batch:
-                all_escaped_packets.append(escaped_batch)
+    # e. Combine surviving and new thermal packets for the next time step
+    if not thermal_packets or len(thermal_packets.get("pos", [])) == 0:
+        active_packets = surviving_packets
+    else:
+        active_packets = {
+            key: np.concatenate([surviving_packets[key], thermal_packets[key]])
+            for key in surviving_packets
+        }
 
-            # Manually update the progress bar by the number of packets processed
-            pbar.update(packets_in_this_batch)
+end_time = time.time()
+print(f"-> Simulation finished in {end_time - setup_time:.2f} seconds.")
 
-    # Combine results from all batches
-    final_data = {}
-    if all_escaped_packets:
-        for key in all_escaped_packets[0].keys():
-            final_data[key] = np.concatenate([d[key] for d in all_escaped_packets])
-
-    results[name] = final_data
-
-    end_time = time.time()
-    print(f" -> Finished in {end_time - start_time:.2f} seconds.")
 
 # --- 4. Plot the Results ---
 
-print("\n--- Plotting Emergent Spectra ---")
+print("\n--- Plotting Emergent Spectrum ---")
 plt.figure(figsize=(12, 8))
-bins = np.linspace(0, 1, 100)
 
-for name, data in results.items():
-    if data and len(data.get("freq", [])) > 0:  # Check that some packets escaped
-        plt.hist(
-            data["freq"], bins=bins, histtype="step", lw=2, label=name, density=True
-        )
+# Combine results from all time steps
+if all_escaped_packets:
+    final_escaped_data = {
+        key: np.concatenate([d[key] for d in all_escaped_packets])
+        for key in all_escaped_packets[0]
+    }
 
+    # Plot the energy-weighted histogram of escaped packet frequencies
+    bins = np.linspace(0, 1, 100)
+    plt.hist(
+        final_escaped_data["freq"],
+        bins=bins,
+        histtype="step",
+        lw=2,
+        label="IMC Simulation Result",
+        density=True,
+        weights=final_escaped_data["energy"],  # Use energy as weights
+    )
 
 # Add a theoretical blackbody curve for comparison
 def planck_shape(freq, T):
-    """Returns the shape of the Planck distribution."""
-    # We use freq**2 instead of freq**3 because we are plotting energy per unit frequency interval
-    # and the number of photons in d(nu) is proportional to E(nu)/h*nu
-    return (freq**2) / (
-        np.expm1(freq / T)
-    )  # np.expm1(x) is exp(x) - 1 for better precision
+    return freq**2 / (np.expm1(freq / T))
 
 
 freq_axis = np.linspace(0.01, 1, 200)
+# Use a temperature characteristic of the simulation
 planck_curve = planck_shape(freq_axis, T=0.22)
-# Normalize planck curve to have the same area as the histograms
-planck_curve /= np.trapz(planck_curve, freq_axis)
+planck_curve /= np.trapezoid(planck_curve, freq_axis)
 
-plt.plot(freq_axis, planck_curve, "r--", lw=2, label="Theoretical Blackbody Shape")
+plt.plot(
+    freq_axis, planck_curve, "r--", lw=2, label="Theoretical Blackbody Shape (T=0.22)"
+)
 
-plt.title(f"Emergent Spectrum vs. Atomic Complexity ({NUM_PACKETS} packets)")
+plt.title(f"Emergent Spectrum from Time-Dependent IMC Simulation")
 plt.xlabel("Frequency (arbitrary units)")
-plt.ylabel("Normalized Number of Packets (Probability Density)")
+plt.ylabel("Normalized Energy Density")
 plt.legend()
 plt.grid(True, alpha=0.4)
 plt.ylim(bottom=0)
